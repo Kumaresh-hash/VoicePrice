@@ -150,6 +150,19 @@ class MainActivity : AppCompatActivity() {
     private fun suggest(question: String) {
         lifecycleScope.launch {
             val q = question.lowercase().trim().trimEnd('.', '?', '!')
+            val many = withContext(Dispatchers.IO) {
+                if (!dbFile.exists() || Regex("under|below|above|over|குறைவ|மேல்").containsMatchIn(q)) emptyList()
+                else runCatching { Fuzzy.mentioned(q, ProductRepo.all(dbFile)) }.getOrDefault(emptyList())
+            }
+            if (many.size > 1) {
+                val answer = many.joinToString(". ") {
+                    t("${it.first} costs ${ProductRepo.fmt(it.second)}", "${it.first} விலை ${ProductRepo.fmt(it.second)} ரூபாய்")
+                }
+                tvAnswer.text = answer
+                if (assistOn || cbSpeak.isChecked) tts.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "ans")
+                else setStatus("Ready.")
+                return@launch
+            }
             val found = withContext(Dispatchers.IO) {
                 if (!dbFile.exists()) emptyList() else runCatching {
                     val rows = ProductRepo.all(dbFile)
@@ -231,6 +244,13 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (e: Exception) { "Save failed: ${e.message}" }
                     tvAnswer.text = msg; setStatus(msg); refreshGrid()
+                    if (msg.startsWith("Saved")) {
+                        val wasOn = assistOn
+                        startFlow(Mode.ADD, false)
+                        resumeAssist = wasOn
+                        pName = nm; pPrice = pr; step = Step.AGAIN
+                        sayAdded()
+                    }
                 }
             }.show()
     }
@@ -629,6 +649,20 @@ class MainActivity : AppCompatActivity() {
         recognizer!!.startListening(i)
     }
 
+    private fun freshRecognizer() {
+        recognizer?.destroy()
+        recognizer = null
+    }
+
+    private fun sayAdded() {
+        val msg = "Added $pName, price ${ProductRepo.fmt(pPrice)} rupees. " +
+            "Do you want to add more products? Say yes to scan the next product, or no."
+        tvPrompt.text = msg
+        updateFlowInfo()
+        tts.language = Locale("en", "IN")
+        tts.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "flow")
+    }
+
     private fun retryListen() {
         if (mode != Mode.NONE) {
             silentCount++
@@ -655,6 +689,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onResults(results: Bundle?) {
             listening = false
+            freshRecognizer()
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
             if (text.isNullOrBlank()) { retryListen(); return }
             silentCount = 0
@@ -671,7 +706,7 @@ class MainActivity : AppCompatActivity() {
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 stopAssist("Microphone permission is needed.", false); return
             }
-            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) recognizer?.cancel()
+            freshRecognizer()
             retryListen()
         }
     }
@@ -712,6 +747,7 @@ class MainActivity : AppCompatActivity() {
     private fun say(text: String) {
         tvPrompt.text = text
         updateFlowInfo()
+        tts.language = speechLocale
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "flow")
     }
 
@@ -737,6 +773,7 @@ class MainActivity : AppCompatActivity() {
         recognizer?.cancel(); listening = false
         handler.removeCallbacksAndMessages(null)
         showHome()
+        tts.language = speechLocale
         if (resumeAssist) { resumeAssist = false; assistOn = true; updateAssistButton() }
         tvAnswer.text = msg
         setStatus(msg)
@@ -744,10 +781,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isYes(s: String) =
-        Regex("\\b(yes|yeah|yep|yup|confirm|ok|okay|sure|correct|right|proceed)\\b").containsMatchIn(s) || listOf("ஆம்", "ஆமா", "சரி").any { s.contains(it) }
+        Regex("\\b(yes|yeah|yep|yup|confirm|ok|okay|sure|correct|right|proceed)\\b").containsMatchIn(s) || listOf("ஆம்", "ஆமா", "சரி", "எஸ்").any { s.contains(it) }
 
     private fun isNo(s: String) =
-        Regex("\\b(no|nope|nah|don't|dont|do not)\\b").containsMatchIn(s) || listOf("இல்லை", "வேண்டாம்").any { s.contains(it) }
+        Regex("\\b(no|nope|nah|don't|dont|do not)\\b").containsMatchIn(s) || listOf("இல்லை", "வேண்டாம்", "நோ").any { s.contains(it) }
 
     private fun tidy(s: String) =
         s.trim().trimEnd('.', ',', '!', '?').replace(Regex("\\s+"), " ")
@@ -863,7 +900,8 @@ class MainActivity : AppCompatActivity() {
                                 finishFlow("Sorry, something went wrong: ${result.removePrefix("ERR:")}")
                             } else {
                                 step = Step.AGAIN
-                                say(t("$result Do you want to ${verb()} another product? Say yes or no.", "$result வேறு பொருள் உள்ளதா? ஆம் அல்லது இல்லை."))
+                                if (mode == Mode.ADD) sayAdded()
+                                else say(t("$result Do you want to ${verb()} another product? Say yes or no.", "$result வேறு பொருள் உள்ளதா? ஆம் அல்லது இல்லை."))
                             }
                         }
                         else -> say(t("Please say yes or no.", "ஆம் அல்லது இல்லை என்று சொல்லுங்கள்."))
@@ -872,6 +910,10 @@ class MainActivity : AppCompatActivity() {
 
                 Step.AGAIN -> {
                     when {
+                        isYes(low) && mode == Mode.ADD -> {
+                            goHome()
+                            takePhoto.launch(photoUri)
+                        }
                         isYes(low) -> {
                             step = Step.NAME; pName = ""; pPrice = 0.0; oldPrice = 0.0; tries = 0
                             say(nameQuestion())

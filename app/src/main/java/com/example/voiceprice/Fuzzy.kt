@@ -23,6 +23,27 @@ object Fuzzy {
         return x.replace(Regex("(.)\\1+"), "$1")
     }
 
+    fun sameSound(a: String, b: String) = a.equals(b, true) || sound(a).let { it.length >= 2 && it == sound(b) }
+
+    /** Every product named in one sentence, in the order spoken. */
+    fun mentioned(q: String, rows: List<Pair<String, Double>>): List<Pair<String, Double>> {
+        val w = q.split(" ", ",").filter { it.isNotBlank() }
+        val out = mutableListOf<Pair<String, Double>>()
+        var i = 0
+        while (i < w.size) {
+            var used = 1
+            for (n in 4 downTo 1) {
+                if (i + n > w.size) continue
+                val part = w.subList(i, i + n).joinToString(" ")
+                val hit = rows.firstOrNull { it.first.trim().equals(part, true) }
+                    ?: rows.firstOrNull { sameSound(it.first.trim(), part) }
+                if (hit != null) { out.add(hit); used = n; break }
+            }
+            i += used
+        }
+        return out.distinct()
+    }
+
     private fun similarity(a: String, b: String): Double {
         var prev = IntArray(b.length + 1) { it }
         for (i in 1..a.length) {
