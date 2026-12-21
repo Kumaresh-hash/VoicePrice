@@ -54,6 +54,8 @@ object ProductRepo {
         return out
     }
 
+    fun all(f: File) = withDb(f) { db, i -> rowsOf(db, i) }
+
     /** Exact match (ignoring case). With fuzzy=true, also accepts a single "contains" match. */
     fun find(f: File, name: String, fuzzy: Boolean): Pair<String, Double>? = withDb(f) { db, i ->
         val rows = rowsOf(db, i)

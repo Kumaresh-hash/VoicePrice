@@ -30,6 +30,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import android.net.Uri
+import android.text.InputType
+import androidx.appcompat.app.AlertDialog
+import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -74,6 +81,136 @@ class MainActivity : AppCompatActivity() {
     private var oldPrice = 0.0
     private var tries = 0
 
+    private var tamil = false
+    private var resumeAssist = false
+    private var pendingPrice: Double? = null
+    private fun t(en: String, ta: String) = if (tamil) ta else en
+    private val speechLocale get() = if (tamil) Locale("ta", "IN") else Locale("en", "IN")
+
+    private fun applyLanguage() {
+        if (tts.setLanguage(speechLocale) < TextToSpeech.LANG_AVAILABLE)
+            setStatus("Voice not installed. Add it in phone Text-to-speech settings.")
+    }
+
+    // ---------- scan ----------
+    private val photoUri: Uri by lazy {
+        FileProvider.getUriForFile(this, "$packageName.files", File(cacheDir, "scan.jpg"))
+    }
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (ok) readPhoto()
+    }
+
+    private fun readPhoto() {
+        setStatus("Reading photo...")
+        try {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                .process(InputImage.fromFilePath(this, photoUri))
+                .addOnSuccessListener { result ->
+                    val name = result.textBlocks.flatMap { it.lines }
+                        .filter { l -> l.text.count { it.isLetter() } >= 3 && !l.text.contains("MRP", true) }
+                        .maxByOrNull { it.boundingBox?.height() ?: 0 }?.text ?: ""
+                    val price = Regex("(?i)(?:m\\.?r\\.?p|₹|\\brs\\b|price)[^0-9]{0,15}([0-9]+(?:\\.[0-9]{1,2})?)")
+                        .find(result.text)?.groupValues?.get(1) ?: ""
+                    confirmScan(tidy(name), price)
+                }
+                .addOnFailureListener { setStatus("Scan failed: ${it.message}") }
+        } catch (e: Exception) { setStatus("Scan failed: ${e.message}") }
+    }
+
+    private fun confirmScan(name: String, price: String) {
+        setStatus("Check the details, then save.")
+        val n = EditText(this).apply { hint = "Product name"; setText(name) }
+        val p = EditText(this).apply {
+            hint = "Price"; setText(price)
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0)
+            addView(n); addView(p)
+        }
+        AlertDialog.Builder(this).setTitle("Scanned product").setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val nm = n.text.toString().trim()
+                val pr = p.text.toString().toDoubleOrNull()
+                if (nm.isEmpty() || pr == null) { confirmScan(nm, p.text.toString()); return@setPositiveButton }
+                lifecycleScope.launch {
+                    val msg = try {
+                        withContext(Dispatchers.IO) {
+                            val old = ProductRepo.find(dbFile, nm, false)
+                            if (old == null) ProductRepo.add(dbFile, nm, pr) else ProductRepo.updatePrice(dbFile, old.first, pr)
+                            "Saved $nm at ${ProductRepo.fmt(pr)}."
+                        }
+                    } catch (e: Exception) { "Save failed: ${e.message}" }
+                    tvAnswer.text = msg; setStatus(msg)
+                }
+            }.show()
+    }
+
+    // ---------- download Excel ----------
+    private val saveExcel = registerForActivityResult(ActivityResultContracts.CreateDocument(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            val msg = try {
+                withContext(Dispatchers.IO) { contentResolver.openOutputStream(uri, "wt")!!.use { XlsxExport.write(dbFile, it) } }
+                "Excel file saved."
+            } catch (e: Exception) { "Save failed: ${e.message}" }
+            setStatus(msg)
+        }
+    }
+
+    // ---------- spoken add / update / delete ----------
+    private fun voiceCommand(q: String): Boolean {
+        var s = q.lowercase().trim().trimEnd('.', '?', '!')
+        val first = s.substringBefore(' ')
+        val m = when {
+            first == "add" || s.contains("சேர்") -> Mode.ADD
+            first == "update" || first == "change" || s.contains("மாற்ற") -> Mode.UPDATE
+            first == "delete" || first == "remove" || s.contains("நீக்க") || s.contains("நீக்கு") -> Mode.DELETE
+            else -> return false
+        }
+        var price: Double? = null
+        if (m != Mode.DELETE) {
+            Regex("\\s(?:(?:at|to|for|price|விலை)\\s+(\\d+(?:\\.\\d+)?)(?:\\s*(?:rupees|rs|ரூபாய்))?|(\\d+(?:\\.\\d+)?)\\s*(?:rupees|rs|ரூபாய்))")
+                .find(s)?.let {
+                    price = it.groupValues[1].ifEmpty { it.groupValues[2] }.toDoubleOrNull()
+                    s = s.removeRange(it.range)
+                }
+        }
+        val filler = setOf("add", "update", "change", "delete", "remove", "the", "a", "new", "product", "price", "of", "பொருள்", "பொருளை", "விலை", "விலையை")
+        fun skip(w: String) = w in filler || listOf("சேர்", "மாற்ற", "நீக்க", "நீக்கு").any { w.startsWith(it) }
+        val rest = s.split(" ").filter { it.isNotBlank() }.dropWhile(::skip).dropLastWhile(::skip).joinToString(" ")
+        val wasOn = assistOn
+        startFlow(m)
+        resumeAssist = wasOn
+        pendingPrice = price
+        if (rest.isNotEmpty()) handleFlowInput(rest)
+        return true
+    }
+
+    private fun priceStep(p: Double) {
+        pPrice = p; step = Step.CONFIRM
+        val new = ProductRepo.fmt(p)
+        say(if (mode == Mode.ADD) t("Add $pName at $new? Say yes or no.", "$pName, விலை $new, சேர்க்கவா? ஆம் அல்லது இல்லை.")
+            else t("Change $pName from ${ProductRepo.fmt(oldPrice)} to $new? Say yes or no.", "$pName விலையை $new ஆக மாற்றவா? ஆம் அல்லது இல்லை."))
+    }
+
+    private fun answerFor(q: String): String {
+        if (tamil) {
+            val rows = ProductRepo.all(dbFile)
+            val hit = rows.filter { q.contains(it.first.trim(), true) }
+            val pick = when {
+                hit.isNotEmpty() -> hit
+                q.contains("குறைந்த") || q.contains("மலிவ") -> listOfNotNull(rows.minByOrNull { it.second })
+                q.contains("அதிக") -> listOfNotNull(rows.maxByOrNull { it.second })
+                else -> emptyList()
+            }
+            if (pick.isNotEmpty()) return pick.joinToString(", ") { "${it.first} விலை ${ProductRepo.fmt(it.second)} ரூபாய்" }
+        }
+        return PriceQA.answer(dbFile.path, q)
+    }
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun setStatus(s: String) { tvStatus.text = s; tvFlowStatus.text = s }
 
@@ -107,9 +244,11 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         dbFile = File(filesDir, "excel.db")
 
+        tamil = getPreferences(MODE_PRIVATE).getBoolean("tamil", false)
+
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts.language = Locale.getDefault()
+                applyLanguage()
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) { runOnUiThread { afterSpeaking() } }
@@ -233,6 +372,21 @@ class MainActivity : AppCompatActivity() {
             addView(menuItem("Add product") { startFlow(Mode.ADD) }, LinearLayout.LayoutParams(match, wrap))
             addView(menuItem("Update product") { startFlow(Mode.UPDATE) }, LinearLayout.LayoutParams(match, wrap))
             addView(menuItem("Delete product") { startFlow(Mode.DELETE) }, LinearLayout.LayoutParams(match, wrap))
+            addView(menuItem("Scan") { goHome(); takePhoto.launch(photoUri) }, LinearLayout.LayoutParams(match, wrap))
+            addView(menuItem("Download Excel") {
+                goHome()
+                if (dbFile.exists()) saveExcel.launch("products.xlsx") else setStatus("No data to download yet.")
+            }, LinearLayout.LayoutParams(match, wrap))
+            fun langLabel() = if (tamil) "Voice: தமிழ் (tap for English)" else "Voice: English (tap for Tamil)"
+            lateinit var lang: TextView
+            lang = menuItem(langLabel()) {
+                goHome(); if (assistOn) stopAssist("", false)
+                recognizer?.cancel(); listening = false
+                tamil = !tamil
+                getPreferences(MODE_PRIVATE).edit().putBoolean("tamil", tamil).apply()
+                lang.text = langLabel(); applyLanguage()
+            }
+            addView(lang, LinearLayout.LayoutParams(match, wrap))
         }
 
         drawer = DrawerLayout(this).apply {
@@ -291,10 +445,11 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         if (listening) { recognizer?.cancel(); listening = false }
         tvHeard.text = "You: $question"
+        if (voiceCommand(question)) return
         lifecycleScope.launch {
             val answer = withContext(Dispatchers.IO) {
                 if (!dbFile.exists()) "Please load an Excel file first."
-                else try { PriceQA.answer(dbFile.path, question) }
+                else try { answerFor(question) }
                      catch (e: Exception) { "Sorry, something went wrong: ${e.message}" }
             }
             tvAnswer.text = answer
@@ -322,7 +477,7 @@ class MainActivity : AppCompatActivity() {
         assistOn = true
         updateAssistButton()
         setStatus("Voice assist on. Say \"stop\" to end.")
-        tts.speak("Voice assist on. Ask about products and prices.", TextToSpeech.QUEUE_FLUSH, null, "hello")
+        tts.speak(t("Voice assist on.", "குரல் உதவி தொடங்கியது."), TextToSpeech.QUEUE_FLUSH, null, "hello")
     }
 
     private fun stopAssist(message: String, speak: Boolean) {
@@ -351,9 +506,9 @@ class MainActivity : AppCompatActivity() {
         }
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocale.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !tamil)
         }
         listening = true
         setStatus("Listening...")
@@ -390,7 +545,7 @@ class MainActivity : AppCompatActivity() {
             if (text.isNullOrBlank()) { retryListen(); return }
             silentCount = 0
             if (mode != Mode.NONE) { handleFlowInput(text); return }
-            val stopWords = Regex("^(stop|exit|quit|goodbye|stop listening|stop assistant|stop voice assist)$")
+            val stopWords = Regex("^(stop|exit|quit|goodbye|stop listening|stop assistant|stop voice assist|நிறுத்து)$")
             if (assistOn && stopWords.matches(text.trim().lowercase())) {
                 stopAssist("Voice assist stopped.", true); return
             }
@@ -417,6 +572,7 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         tts.stop()
 
+        resumeAssist = false; pendingPrice = null
         mode = m; step = Step.NAME; pName = ""; pPrice = 0.0; oldPrice = 0.0; tries = 0; silentCount = 0
         homePanel.visibility = View.GONE
         flowPanel.visibility = View.VISIBLE
@@ -431,9 +587,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun nameQuestion() = when (mode) {
-        Mode.ADD -> "Which product do you want to add?"
-        Mode.UPDATE -> "Which product do you want to update?"
-        else -> "Which product do you want to delete?"
+        Mode.ADD -> t("Which product do you want to add?", "எந்த பொருளை சேர்க்க வேண்டும்?")
+        Mode.UPDATE -> t("Which product do you want to update?", "எந்த பொருளை மாற்ற வேண்டும்?")
+        else -> t("Which product do you want to delete?", "எந்த பொருளை நீக்க வேண்டும்?")
     }
 
     private fun verb() = when (mode) { Mode.ADD -> "add"; Mode.UPDATE -> "update"; else -> "delete" }
@@ -465,16 +621,17 @@ class MainActivity : AppCompatActivity() {
         recognizer?.cancel(); listening = false
         handler.removeCallbacksAndMessages(null)
         showHome()
+        if (resumeAssist) { resumeAssist = false; assistOn = true; updateAssistButton() }
         tvAnswer.text = msg
         setStatus(msg)
         tts.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "end")
     }
 
     private fun isYes(s: String) =
-        Regex("\\b(yes|yeah|yep|yup|confirm|ok|okay|sure|correct|right|proceed)\\b").containsMatchIn(s)
+        Regex("\\b(yes|yeah|yep|yup|confirm|ok|okay|sure|correct|right|proceed)\\b").containsMatchIn(s) || listOf("ஆம்", "ஆமா", "சரி").any { s.contains(it) }
 
     private fun isNo(s: String) =
-        Regex("\\b(no|nope|nah|don't|dont|do not)\\b").containsMatchIn(s)
+        Regex("\\b(no|nope|nah|don't|dont|do not)\\b").containsMatchIn(s) || listOf("இல்லை", "வேண்டாம்").any { s.contains(it) }
 
     private fun tidy(s: String) =
         s.trim().trimEnd('.', ',', '!', '?').replace(Regex("\\s+"), " ")
@@ -516,7 +673,7 @@ class MainActivity : AppCompatActivity() {
         tvFlowHeard.text = "You: $text"
         val low = text.lowercase()
 
-        if (Regex("\\b(cancel|stop|exit|quit)\\b").containsMatchIn(low)) { finishFlow("Cancelled."); return }
+        if (Regex("\\b(cancel|stop|exit|quit)\\b").containsMatchIn(low) || low == "ரத்து" || low == "நிறுத்து") { finishFlow("Cancelled."); return }
 
         lifecycleScope.launch {
             when (step) {
@@ -533,7 +690,7 @@ class MainActivity : AppCompatActivity() {
                                     "Say a different product name, or say cancel.")
                             } else {
                                 pName = name; step = Step.PRICE
-                                say("What is the price of $pName?")
+                                pendingPrice?.let { priceStep(it) } ?: say(t("What is the price of $pName?", "$pName விலை என்ன?"))
                             }
                         }
                         Mode.UPDATE, Mode.DELETE -> {
@@ -545,10 +702,10 @@ class MainActivity : AppCompatActivity() {
                                 pName = found.first; oldPrice = found.second
                                 if (mode == Mode.UPDATE) {
                                     step = Step.PRICE
-                                    say("$pName currently costs ${ProductRepo.fmt(oldPrice)}. What is the new price?")
+                                    pendingPrice?.let { priceStep(it) } ?: say(t("$pName currently costs ${ProductRepo.fmt(oldPrice)}. What is the new price?", "$pName புதிய விலை என்ன?"))
                                 } else {
                                     step = Step.CONFIRM
-                                    say("Delete $pName, priced at ${ProductRepo.fmt(oldPrice)}? Say yes or no.")
+                                    say(t("Delete $pName, priced at ${ProductRepo.fmt(oldPrice)}? Say yes or no.", "$pName நீக்கவா? ஆம் அல்லது இல்லை."))
                                 }
                             }
                         }
@@ -559,19 +716,15 @@ class MainActivity : AppCompatActivity() {
                 Step.PRICE -> {
                     val p = parsePrice(low)
                     if (p == null || p < 0) {
-                        say("I did not catch a price. Please say or type a number.")
+                        say(t("I did not catch a price. Please say or type a number.", "விலையை எண்ணாக சொல்லுங்கள்."))
                     } else {
-                        pPrice = p; step = Step.CONFIRM
-                        say(
-                            if (mode == Mode.ADD) "Add $pName at ${ProductRepo.fmt(p)}? Say yes or no."
-                            else "Change $pName from ${ProductRepo.fmt(oldPrice)} to ${ProductRepo.fmt(p)}? Say yes or no."
-                        )
+                        priceStep(p)
                     }
                 }
 
                 Step.CONFIRM -> {
                     when {
-                        isNo(low) -> finishFlow("Okay, cancelled.")
+                        isNo(low) -> finishFlow(t("Okay, cancelled.", "ரத்து செய்யப்பட்டது."))
                         isYes(low) -> {
                             val result = withContext(Dispatchers.IO) {
                                 try {
@@ -590,7 +743,7 @@ class MainActivity : AppCompatActivity() {
                                 say("$result Do you want to ${verb()} another product? Say yes or no.")
                             }
                         }
-                        else -> say("Please say yes or no.")
+                        else -> say(t("Please say yes or no.", "ஆம் அல்லது இல்லை என்று சொல்லுங்கள்."))
                     }
                 }
 
@@ -600,8 +753,8 @@ class MainActivity : AppCompatActivity() {
                             step = Step.NAME; pName = ""; pPrice = 0.0; oldPrice = 0.0; tries = 0
                             say(nameQuestion())
                         }
-                        isNo(low) -> finishFlow("Okay, done.")
-                        else -> say("Please say yes or no.")
+                        isNo(low) -> finishFlow(t("Okay, done.", "முடிந்தது."))
+                        else -> say(t("Please say yes or no.", "ஆம் அல்லது இல்லை என்று சொல்லுங்கள்."))
                     }
                 }
             }
