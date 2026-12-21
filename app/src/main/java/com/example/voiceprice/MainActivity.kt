@@ -41,8 +41,8 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Mode { NONE, ADD, UPDATE, DELETE }
-    private enum class Step { NAME, PRICE, CONFIRM, AGAIN }
+    private enum class Mode { NONE, ADD, UPDATE, DELETE, FIND }
+    private enum class Step { NAME, PICK, PRICE, CONFIRM, AGAIN }
 
     private lateinit var tts: TextToSpeech
     private lateinit var dbFile: File
@@ -82,6 +82,94 @@ class MainActivity : AppCompatActivity() {
     private var tries = 0
 
     private var tamil = false
+    private var choices = listOf<Pair<String, Double>>()
+    private lateinit var grid: TableLayout
+
+    private fun refreshGrid() {
+        if (!::grid.isInitialized) return
+        lifecycleScope.launch {
+            val rows = withContext(Dispatchers.IO) {
+                if (dbFile.exists()) runCatching { ProductRepo.all(dbFile) }.getOrDefault(emptyList()) else emptyList()
+            }
+            grid.removeAllViews()
+            fun line(a: String, b: String, c: String, color: Int) = TableRow(this@MainActivity).apply {
+                listOf(a, b, c).forEach { v ->
+                    addView(TextView(context).apply {
+                        text = v; textSize = 16f; setPadding(dp(8), dp(8), dp(8), dp(8))
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            setColor(color); setStroke(1, Color.GRAY)
+                        }
+                        setTextColor(Color.BLACK)
+                    }, TableRow.LayoutParams(TableRow.LayoutParams.WRAP_CONTENT, TableRow.LayoutParams.MATCH_PARENT))
+                }
+            }
+            grid.addView(line("#", t("Product", "பொருள்"), t("Price", "விலை"), 0xFFC5CAE9.toInt()))
+            rows.forEachIndexed { i, r -> grid.addView(line("${i + 1}", r.first, ProductRepo.fmt(r.second), Color.WHITE)) }
+        }
+    }
+
+    private fun pickStep(found: List<Pair<String, Double>>) {
+        choices = found; step = Step.PICK
+        if (found.size == 1) {
+            val (n, p) = found[0]
+            say(t("Did you mean $n, price ${ProductRepo.fmt(p)}? Say yes or no.",
+                "$n, விலை ${ProductRepo.fmt(p)}. இதுவா? ஆம் அல்லது இல்லை."))
+        } else {
+            val list = found.mapIndexed { i, r -> "${i + 1}. ${r.first}" }.joinToString(", ")
+            say(t("Did you mean: $list? Say the number.", "இவற்றில் எது: $list? எண்ணைச் சொல்லுங்கள்."))
+        }
+    }
+
+    private fun chosen(low: String): Pair<String, Double>? {
+        choices.firstOrNull { it.first.equals(low.trim(), true) }?.let { return it }
+        if (choices.size == 1) return if (isYes(low)) choices[0] else null
+        val words = listOf(listOf("ஒன்று", "ஒண்ணு", "first"), listOf("இரண்டு", "ரெண்டு", "second"),
+            listOf("மூன்று", "மூணு", "third"), listOf("நான்கு", "நாலு", "fourth"), listOf("ஐந்து", "அஞ்சு", "fifth"))
+        val w = words.indexOfFirst { l -> l.any { low.contains(it) } }
+        val i = if (w >= 0) w else (parsePrice(low)?.toInt() ?: 0) - 1
+        return choices.getOrNull(i) ?: Fuzzy.matches(low, choices).singleOrNull()
+    }
+
+    private fun picked(r: Pair<String, Double>) {
+        pName = r.first; oldPrice = r.second
+        val old = ProductRepo.fmt(oldPrice)
+        when (mode) {
+            Mode.FIND -> finishFlow(t("$pName costs $old.", "$pName விலை $old ரூபாய்."))
+            Mode.UPDATE -> {
+                step = Step.PRICE
+                pendingPrice?.let { priceStep(it) } ?: say(t("$pName costs $old. What is the new price?", "$pName புதிய விலை என்ன?"))
+            }
+            else -> {
+                step = Step.CONFIRM
+                say(t("Delete $pName, priced at $old? Say yes or no.", "$pName நீக்கவா? ஆம் அல்லது இல்லை."))
+            }
+        }
+    }
+
+    /** Offers close product names first, otherwise answers normally. */
+    private fun suggest(question: String) {
+        lifecycleScope.launch {
+            val q = question.lowercase().trim().trimEnd('.', '?', '!')
+            val found = withContext(Dispatchers.IO) {
+                if (!dbFile.exists()) emptyList() else runCatching {
+                    val rows = ProductRepo.all(dbFile)
+                    val skip = setOf("price", "rate", "of", "what", "is", "the", "how", "much", "cost", "does", "for", "tell", "me", "find", "search",
+                        "விலை", "என்ன", "எவ்வளவு", "பொருள்", "ரூபாய்")
+                    val general = Regex("cheapest|highest|lowest|average|total|how many|list|all|under|below|above|over|குறைந்த|அதிக|மலிவ|மொத்த|சராசரி|எத்தனை|பட்டியல்")
+                    if (general.containsMatchIn(q) || rows.any { q.contains(it.first.trim().lowercase()) }) emptyList()
+                    else Fuzzy.matches(q.split(" ").filter { it !in skip }.joinToString(" "), rows)
+                }.getOrDefault(emptyList())
+            }
+            if (found.isEmpty()) reply(question)
+            else {
+                val wasOn = assistOn
+                startFlow(Mode.FIND, false)
+                resumeAssist = wasOn
+                pickStep(found)
+            }
+        }
+    }
+
     private var resumeAssist = false
     private var pendingPrice: Double? = null
     private fun t(en: String, ta: String) = if (tamil) ta else en
@@ -142,7 +230,7 @@ class MainActivity : AppCompatActivity() {
                             "Saved $nm at ${ProductRepo.fmt(pr)}."
                         }
                     } catch (e: Exception) { "Save failed: ${e.message}" }
-                    tvAnswer.text = msg; setStatus(msg)
+                    tvAnswer.text = msg; setStatus(msg); refreshGrid()
                 }
             }.show()
     }
@@ -208,6 +296,17 @@ class MainActivity : AppCompatActivity() {
             }
             if (pick.isNotEmpty()) return pick.joinToString(", ") { "${it.first} விலை ${ProductRepo.fmt(it.second)} ரூபாய்" }
         }
+        if (tamil) {
+            val rows = ProductRepo.all(dbFile)
+            val total = rows.sumOf { it.second }
+            return when {
+                q.contains("மொத்த") -> "மொத்த விலை ${ProductRepo.fmt(total)} ரூபாய்"
+                q.contains("சராசரி") && rows.isNotEmpty() -> "சராசரி விலை ${ProductRepo.fmt(total / rows.size)} ரூபாய்"
+                q.contains("எத்தனை") -> "${rows.size} பொருட்கள் உள்ளன"
+                q.contains("பட்டியல்") -> rows.take(10).joinToString(", ") { "${it.first} ${ProductRepo.fmt(it.second)}" }
+                else -> "மன்னிக்கவும், அந்தப் பொருள் கிடைக்கவில்லை."
+            }
+        }
         return PriceQA.answer(dbFile.path, q)
     }
 
@@ -223,6 +322,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.IO) {
                     contentResolver.openInputStream(uri)!!.use { ExcelLoader.load(it, dbFile) }
                 }
+                refreshGrid()
                 setStatus("File loaded. Type, tap Mic, or start Voice assist.")
             } catch (e: Exception) { setStatus("Load failed: ${e.message}") }
         }
@@ -270,22 +370,22 @@ class MainActivity : AppCompatActivity() {
         tvAnswer = TextView(this).apply { textSize = 20f }
 
         val btnPick = Button(this).apply {
-            text = "Pick Excel file"
+            text = t("Pick Excel file", "Excel கோப்பைத் தேர்வு செய்")
             setOnClickListener {
                 pickFile.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
             }
         }
         etQuestion = EditText(this).apply {
-            hint = "Type your question, e.g. price of apple"
+            hint = t("Type your question, e.g. price of apple", "உங்கள் கேள்வியை எழுதுங்கள்")
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) { submitText(); true } else false
             }
         }
-        val btnAsk = Button(this).apply { text = "Ask"; setOnClickListener { submitText() } }
+        val btnAsk = Button(this).apply { text = t("Ask", "கேள்"); setOnClickListener { submitText() } }
         val btnMic = Button(this).apply {
-            text = "Mic"
+            text = t("Mic", "பேசு")
             setOnClickListener { tts.stop(); assistOn = false; updateAssistButton(); startListening() }
         }
         val row = LinearLayout(this).apply {
@@ -296,11 +396,18 @@ class MainActivity : AppCompatActivity() {
         btnAssist = Button(this).apply {
             setOnClickListener { if (assistOn) stopAssist("Voice assist stopped.", true) else startAssist() }
         }
-        cbSpeak = CheckBox(this).apply { text = "Speak answers aloud"; isChecked = true }
+        cbSpeak = CheckBox(this).apply { text = t("Speak answers aloud", "பதிலை சத்தமாக சொல்"); isChecked = true }
 
         val homeColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40)
-            listOf(btnPick, tvStatus, etQuestion, row, btnAssist, cbSpeak, tvHeard, tvAnswer).forEach {
+            val btnLang = Button(context).apply {
+            text = t("தமிழில் பேச", "Switch to English")
+            setOnClickListener {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("tamil", !tamil).apply()
+                recreate()
+            }
+        }
+        listOf(btnLang, btnPick, tvStatus, etQuestion, row, btnAssist, cbSpeak, tvHeard, tvAnswer).forEach {
                 addView(it, LinearLayout.LayoutParams(match, wrap))
             }
         }
@@ -312,16 +419,16 @@ class MainActivity : AppCompatActivity() {
         tvFlowInfo = TextView(this).apply { textSize = 16f }
         tvFlowHeard = TextView(this).apply { textSize = 16f }
         etFlow = EditText(this).apply {
-            hint = "Type your answer here"
+            hint = t("Type your answer here", "பதிலை எழுதுங்கள்")
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) { submitFlowText(); true } else false
             }
         }
-        val btnSend = Button(this).apply { text = "Send"; setOnClickListener { submitFlowText() } }
+        val btnSend = Button(this).apply { text = t("Send", "அனுப்பு"); setOnClickListener { submitFlowText() } }
         val btnFlowMic = Button(this).apply {
-            text = "Mic"
+            text = t("Mic", "பேசு")
             setOnClickListener { tts.stop(); silentCount = 0; startListening() }
         }
         val flowRow = LinearLayout(this).apply {
@@ -329,7 +436,7 @@ class MainActivity : AppCompatActivity() {
             addView(btnSend, LinearLayout.LayoutParams(0, wrap, 1f))
             addView(btnFlowMic, LinearLayout.LayoutParams(0, wrap, 1f))
         }
-        val btnCancel = Button(this).apply { text = "Cancel"; setOnClickListener { finishFlow("Cancelled.") } }
+        val btnCancel = Button(this).apply { text = t("Cancel", "ரத்து"); setOnClickListener { finishFlow("Cancelled.") } }
         val flowColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40)
             listOf(tvFlowStatus, tvPrompt, tvFlowInfo, etFlow, flowRow, btnCancel, tvFlowHeard).forEach {
@@ -351,7 +458,9 @@ class MainActivity : AppCompatActivity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(toolbar, LinearLayout.LayoutParams(match, dp(56)))
-            addView(frame, LinearLayout.LayoutParams(match, match))
+            addView(frame, LinearLayout.LayoutParams(match, 0, 1f))
+            grid = TableLayout(context).apply { setColumnStretchable(1, true); setColumnShrinkable(1, true) }
+            addView(ScrollView(context).apply { addView(grid) }, LinearLayout.LayoutParams(match, 0, 1f))
         }
 
         // ----- side navigation drawer -----
@@ -384,7 +493,7 @@ class MainActivity : AppCompatActivity() {
                 recognizer?.cancel(); listening = false
                 tamil = !tamil
                 getPreferences(MODE_PRIVATE).edit().putBoolean("tamil", tamil).apply()
-                lang.text = langLabel(); applyLanguage()
+                lang.text = langLabel(); applyLanguage(); recreate()
             }
             addView(lang, LinearLayout.LayoutParams(match, wrap))
         }
@@ -401,6 +510,7 @@ class MainActivity : AppCompatActivity() {
         toggle.syncState()
 
         setContentView(drawer)
+        refreshGrid()
         updateAssistButton()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -418,6 +528,7 @@ class MainActivity : AppCompatActivity() {
         homePanel.visibility = View.VISIBLE
         flowPanel.visibility = View.GONE
         toolbar.title = "Voice Price"
+        refreshGrid()
     }
 
     private fun goHome() {
@@ -445,7 +556,10 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         if (listening) { recognizer?.cancel(); listening = false }
         tvHeard.text = "You: $question"
-        if (voiceCommand(question)) return
+        if (!voiceCommand(question)) suggest(question)
+    }
+
+    private fun reply(question: String) {
         lifecycleScope.launch {
             val answer = withContext(Dispatchers.IO) {
                 if (!dbFile.exists()) "Please load an Excel file first."
@@ -469,7 +583,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateAssistButton() {
-        btnAssist.text = if (assistOn) "Stop voice assist" else "Start voice assist (hands-free)"
+        btnAssist.text = if (assistOn) t("Stop voice assist", "குரல் உதவியை நிறுத்து") else t("Start voice assist (hands-free)", "குரல் உதவியைத் தொடங்கு")
     }
 
     private fun startAssist() {
@@ -511,7 +625,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !tamil)
         }
         listening = true
-        setStatus("Listening...")
+        setStatus(t("Listening...", "கேட்கிறேன்..."))
         recognizer!!.startListening(i)
     }
 
@@ -565,7 +679,7 @@ class MainActivity : AppCompatActivity() {
     // =====================================================================
     //  Voice-guided flows: add / update / delete
     // =====================================================================
-    private fun startFlow(m: Mode) {
+    private fun startFlow(m: Mode, askName: Boolean = true) {
         drawer.closeDrawer(GravityCompat.START)
         if (assistOn) stopAssist("", false)
         recognizer?.cancel(); listening = false
@@ -579,11 +693,12 @@ class MainActivity : AppCompatActivity() {
         toolbar.title = when (m) {
             Mode.ADD -> "Add product"
             Mode.UPDATE -> "Update product"
+            Mode.FIND -> "Find product"
             else -> "Delete product"
         }
         tvFlowHeard.text = ""
         updateFlowInfo()
-        say(nameQuestion())
+        if (askName) say(nameQuestion())
     }
 
     private fun nameQuestion() = when (mode) {
@@ -601,6 +716,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateFlowInfo() {
+        refreshGrid()
         val sb = StringBuilder()
         if (pName.isNotEmpty()) sb.append("Product: ").append(pName).append("\n")
         if (mode == Mode.UPDATE && pName.isNotEmpty()) sb.append("Current price: ").append(ProductRepo.fmt(oldPrice)).append("\n")
@@ -680,7 +796,7 @@ class MainActivity : AppCompatActivity() {
                 Step.NAME -> {
                     val name = tidy(text)
                     val found = try {
-                        withContext(Dispatchers.IO) { ProductRepo.find(dbFile, name, mode != Mode.ADD) }
+                        withContext(Dispatchers.IO) { ProductRepo.find(dbFile, name, false) }
                     } catch (e: Exception) { finishFlow("Sorry, ${e.message}"); return@launch }
 
                     when (mode) {
@@ -694,22 +810,29 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         Mode.UPDATE, Mode.DELETE -> {
-                            if (found == null) {
+                            val near = if (found != null) emptyList() else withContext(Dispatchers.IO) {
+                                Fuzzy.matches(name, ProductRepo.all(dbFile))
+                            }
+                            if (near.isNotEmpty()) pickStep(near)
+                            else if (found == null) {
                                 tries++
                                 if (tries >= 3) finishFlow("I could not find that product. Cancelled.")
                                 else say("I could not find $name. Say the product name again, or say cancel.")
                             } else {
-                                pName = found.first; oldPrice = found.second
-                                if (mode == Mode.UPDATE) {
-                                    step = Step.PRICE
-                                    pendingPrice?.let { priceStep(it) } ?: say(t("$pName currently costs ${ProductRepo.fmt(oldPrice)}. What is the new price?", "$pName புதிய விலை என்ன?"))
-                                } else {
-                                    step = Step.CONFIRM
-                                    say(t("Delete $pName, priced at ${ProductRepo.fmt(oldPrice)}? Say yes or no.", "$pName நீக்கவா? ஆம் அல்லது இல்லை."))
-                                }
+                                picked(found)
                             }
                         }
                         else -> {}
+                    }
+                }
+
+                Step.PICK -> {
+                    val r = chosen(low)
+                    when {
+                        r != null -> picked(r)
+                        isNo(low) && mode == Mode.FIND -> finishFlow(t("Okay, cancelled.", "ரத்து செய்யப்பட்டது."))
+                        isNo(low) -> { step = Step.NAME; say(nameQuestion()) }
+                        else -> pickStep(choices)
                     }
                 }
 
@@ -729,9 +852,9 @@ class MainActivity : AppCompatActivity() {
                             val result = withContext(Dispatchers.IO) {
                                 try {
                                     when (mode) {
-                                        Mode.ADD -> { ProductRepo.add(dbFile, pName, pPrice); "Added $pName at ${ProductRepo.fmt(pPrice)}." }
-                                        Mode.UPDATE -> { ProductRepo.updatePrice(dbFile, pName, pPrice); "Updated $pName to ${ProductRepo.fmt(pPrice)}." }
-                                        Mode.DELETE -> { ProductRepo.delete(dbFile, pName); "Deleted $pName." }
+                                        Mode.ADD -> { ProductRepo.add(dbFile, pName, pPrice); t("Added $pName at ${ProductRepo.fmt(pPrice)}.", "$pName சேர்க்கப்பட்டது.") }
+                                        Mode.UPDATE -> { ProductRepo.updatePrice(dbFile, pName, pPrice); t("Updated $pName to ${ProductRepo.fmt(pPrice)}.", "$pName விலை மாற்றப்பட்டது.") }
+                                        Mode.DELETE -> { ProductRepo.delete(dbFile, pName); t("Deleted $pName.", "$pName நீக்கப்பட்டது.") }
                                         else -> ""
                                     }
                                 } catch (e: Exception) { "ERR:${e.message}" }
@@ -740,7 +863,7 @@ class MainActivity : AppCompatActivity() {
                                 finishFlow("Sorry, something went wrong: ${result.removePrefix("ERR:")}")
                             } else {
                                 step = Step.AGAIN
-                                say("$result Do you want to ${verb()} another product? Say yes or no.")
+                                say(t("$result Do you want to ${verb()} another product? Say yes or no.", "$result வேறு பொருள் உள்ளதா? ஆம் அல்லது இல்லை."))
                             }
                         }
                         else -> say(t("Please say yes or no.", "ஆம் அல்லது இல்லை என்று சொல்லுங்கள்."))

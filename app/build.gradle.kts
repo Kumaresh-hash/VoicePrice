@@ -7,8 +7,15 @@ android {
     compileSdk = 34
     defaultConfig {
         applicationId = "com.example.voiceprice"
-        minSdk = 24; targetSdk = 34; versionCode = 1; versionName = "1.0"
+        minSdk = 24; targetSdk = 34; versionCode = (System.currentTimeMillis() / 60000).toInt(); versionName = "1.0"
     }
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("app.p12"); storeType = "PKCS12"
+            storePassword = "voiceprice"; keyAlias = "app"; keyPassword = "voiceprice"
+        }
+    }
+    buildTypes { getByName("debug") { signingConfig = signingConfigs.getByName("fixed") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
