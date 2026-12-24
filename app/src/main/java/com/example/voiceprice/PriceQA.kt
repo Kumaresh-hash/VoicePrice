@@ -10,30 +10,8 @@ object PriceQA {
         if (d == Math.floor(d)) d.toLong().toString() else String.format(Locale.US, "%.2f", d)
 
     fun answer(dbPath: String, question: String): String {
-        val db = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READONLY)
-        db.use {
-            val table = db.rawQuery("SELECT name FROM sqlite_master WHERE type='table' " +
-                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'android_%' LIMIT 1", null)
-                .use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return "No data loaded."
-
-            var pCol: String? = null
-            var nCol: String? = null
-            db.rawQuery("PRAGMA table_info(\"$table\")", null).use { c ->
-                while (c.moveToNext()) {
-                    val name = c.getString(1)
-                    val real = c.getString(2).equals("REAL", true)
-                    if (real && pCol == null) pCol = name
-                    if (!real && nCol == null) nCol = name
-                }
-            }
-            val price = pCol ?: return "I could not find a price column."
-            val name = nCol ?: return "I could not find a product column."
-
-            val rows = mutableListOf<Pair<String, Double>>()
-            db.rawQuery("SELECT \"$name\", \"$price\" FROM \"$table\" " +
-                "WHERE \"$name\" IS NOT NULL AND \"$price\" IS NOT NULL", null).use { c ->
-                while (c.moveToNext()) rows.add(c.getString(0) to c.getDouble(1))
-            }
+        run {
+            val rows = ProductRepo.all(java.io.File(dbPath))
             if (rows.isEmpty()) return "The file has no products."
 
             val q = clean(question)

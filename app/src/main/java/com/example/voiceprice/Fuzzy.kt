@@ -56,6 +56,18 @@ object Fuzzy {
         return 1.0 - prev[b.length].toDouble() / maxOf(a.length, b.length, 1)
     }
 
+    /** 0..1: how close a name is to the query, by spelling and by sound. */
+    fun score(query: String, name: String): Double {
+        val q = query.lowercase().trim(); val n = name.lowercase().trim()
+        if (q.length < 2 || n.isEmpty()) return 0.0
+        val words = n.split(" ")
+        var s = similarity(q, n)
+        if (words.any { similarity(q, it) >= 0.75 }) s = maxOf(s, 0.75)
+        val qs = sound(q)
+        if (qs.length >= 2 && (sound(n) == qs || words.any { sound(it) == qs })) s = maxOf(s, 0.85)
+        return s
+    }
+
     fun matches(query: String, rows: List<Pair<String, Double>>): List<Pair<String, Double>> {
         val q = query.lowercase().trim()
         if (q.length < 2) return emptyList()

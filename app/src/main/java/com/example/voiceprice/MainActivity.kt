@@ -30,6 +30,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import android.text.Editable
+import android.text.TextWatcher
 import android.net.Uri
 import android.text.InputType
 import androidx.appcompat.app.AlertDialog
@@ -42,7 +44,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private enum class Mode { NONE, ADD, UPDATE, DELETE, FIND }
-    private enum class Step { NAME, PICK, PRICE, CONFIRM, AGAIN }
+    private enum class Step { NAME, PICK, PRICE, BATCH, MFG, EXPIRY, RETAIL, CONFIRM, AGAIN }
 
     private lateinit var tts: TextToSpeech
     private lateinit var dbFile: File
@@ -84,18 +86,23 @@ class MainActivity : AppCompatActivity() {
     private var tamil = false
     private var choices = listOf<Pair<String, Double>>()
     private lateinit var grid: TableLayout
+    private lateinit var etSearch: EditText
+    private val fillers = setOf("price", "rate", "of", "what", "is", "the", "how", "much", "cost", "does", "for", "tell", "me", "find", "search", "show",
+        "விலை", "என்ன", "எவ்வளவு", "பொருள்", "ரூபாய்")
 
     private fun refreshGrid() {
         if (!::grid.isInitialized) return
         lifecycleScope.launch {
-            val rows = withContext(Dispatchers.IO) {
-                if (dbFile.exists()) runCatching { ProductRepo.all(dbFile) }.getOrDefault(emptyList()) else emptyList()
+            val query = etSearch.text.toString()
+            val g = withContext(Dispatchers.IO) {
+                if (dbFile.exists()) runCatching { ProductRepo.details(dbFile, query) }.getOrNull() else null
             }
             grid.removeAllViews()
-            fun line(a: String, b: String, c: String, color: Int) = TableRow(this@MainActivity).apply {
-                listOf(a, b, c).forEach { v ->
+            if (g == null) return@launch
+            fun line(cells: List<String>, color: Int) = TableRow(this@MainActivity).apply {
+                cells.forEach { v ->
                     addView(TextView(context).apply {
-                        text = v; textSize = 16f; setPadding(dp(8), dp(8), dp(8), dp(8))
+                        text = v; textSize = 16f; maxWidth = dp(240); setPadding(dp(8), dp(8), dp(8), dp(8))
                         background = android.graphics.drawable.GradientDrawable().apply {
                             setColor(color); setStroke(1, Color.GRAY)
                         }
@@ -103,9 +110,40 @@ class MainActivity : AppCompatActivity() {
                     }, TableRow.LayoutParams(TableRow.LayoutParams.WRAP_CONTENT, TableRow.LayoutParams.MATCH_PARENT))
                 }
             }
-            grid.addView(line("#", t("Product", "பொருள்"), t("Price", "விலை"), 0xFFC5CAE9.toInt()))
-            rows.forEachIndexed { i, r -> grid.addView(line("${i + 1}", r.first, ProductRepo.fmt(r.second), Color.WHITE)) }
+            grid.addView(line(listOf("#") + g.headers.map { it.replace('_', ' ') }, 0xFFC5CAE9.toInt()))
+            g.rows.take(300).forEachIndexed { i, r ->
+                grid.addView(line(listOf("${i + 1}") + r, if (i < g.hits) 0xFFFFF59D.toInt() else Color.WHITE)
+                    .apply { setOnClickListener { editDetails(g, r) } })
+            }
         }
+    }
+
+    private fun extraFields(box: LinearLayout, values: List<String>): List<EditText> =
+        listOf("Mfg date (dd-mm-yyyy)", "Expiry date (dd-mm-yyyy)", "Batch no", "Available quantity", "Retail price").mapIndexed { i, label ->
+            EditText(this).apply {
+                hint = label; setText(values[i])
+                if (i >= 3) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                box.addView(this)
+            }
+        }
+
+    private fun editDetails(g: ProductRepo.GridData, row: List<String>) {
+        val values = ProductRepo.extraNames().map { k ->
+            g.headers.indexOfFirst { it.equals(k, true) }.let { if (it < 0) "" else row[it] }
+        }
+        val name = row[g.nameIdx]
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0) }
+        val fields = extraFields(box, values)
+        AlertDialog.Builder(this).setTitle(name).setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val entered = fields.map { it.text.toString() }
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) { runCatching { ProductRepo.setDetails(dbFile, name, entered, false) }.isSuccess }
+                    setStatus(if (ok) "Details saved." else "Save failed.")
+                    refreshGrid()
+                }
+            }.show()
     }
 
     private fun pickStep(found: List<Pair<String, Double>>) {
@@ -185,10 +223,37 @@ class MainActivity : AppCompatActivity() {
 
     private var resumeAssist = false
     private var pendingPrice: Double? = null
+    private var fromScan = false
+    private var dBatch = ""; private var dMfg = ""; private var dExp = ""; private var dRetail = ""
+    private fun clearDetails() { dBatch = ""; dMfg = ""; dExp = ""; dRetail = "" }
+    private fun isSkip(low: String) = low.startsWith("skip") || low in listOf("no", "none", "next", "blank", "இல்லை", "வேண்டாம்", "தவிர்")
+
+    /** Spoken or typed date to dd-MM-yyyy; unchanged if it cannot be read. */
+    private fun normDate(s: String): String {
+        val x = s.trim().replace(Regex("[./,]"), "-").replace(Regex("\\s+"), " ")
+        for (f in listOf("d-M-yy", "d MMMM yyyy", "d MMM yyyy", "MMMM d yyyy", "d M yy", "MMMM yyyy", "MMM yyyy")) {
+            try {
+                val p = java.text.SimpleDateFormat(f, Locale.ENGLISH).apply { isLenient = false }
+                return java.text.SimpleDateFormat("dd-MM-yyyy", Locale.ENGLISH).format(p.parse(x)!!)
+            } catch (e: Exception) { }
+        }
+        return s.trim()
+    }
+
+    private fun detailPrompt(s: Step) {
+        step = s
+        say(when (s) {
+            Step.BATCH -> t("Batch number? Say skip to leave blank.", "பேட்ச் எண் என்ன? வேண்டாம் என்றால் skip என்று சொல்லுங்கள்.")
+            Step.MFG -> t("Manufacture date? Say skip to leave blank.", "தயாரிப்பு தேதி என்ன? வேண்டாம் என்றால் skip.")
+            Step.EXPIRY -> t("Expiry date? Say skip to leave blank.", "காலாவதி தேதி என்ன? வேண்டாம் என்றால் skip.")
+            else -> t("Retail price? Say skip to leave blank.", "விற்பனை விலை என்ன? வேண்டாம் என்றால் skip.")
+        })
+    }
     private fun t(en: String, ta: String) = if (tamil) ta else en
     private val speechLocale get() = if (tamil) Locale("ta", "IN") else Locale("en", "IN")
 
     private fun applyLanguage() {
+        tts.setSpeechRate(1.2f)
         if (tts.setLanguage(speechLocale) < TextToSpeech.LANG_AVAILABLE)
             setStatus("Voice not installed. Add it in phone Text-to-speech settings.")
     }
@@ -212,13 +277,16 @@ class MainActivity : AppCompatActivity() {
                         .maxByOrNull { it.boundingBox?.height() ?: 0 }?.text ?: ""
                     val price = Regex("(?i)(?:m\\.?r\\.?p|₹|\\brs\\b|price)[^0-9]{0,15}([0-9]+(?:\\.[0-9]{1,2})?)")
                         .find(result.text)?.groupValues?.get(1) ?: ""
-                    confirmScan(tidy(name), price)
+                    fun grab(p: String) = Regex("(?i)$p").find(result.text)?.groupValues?.get(1) ?: ""
+                    val date = "[^0-9\\n]{0,12}?((?:[0-9]{1,2}[-/. ])?(?:[0-9]{1,2}|[A-Z]{3})[-/. ][0-9]{2,4})"
+                    confirmScan(tidy(name), price, listOf(grab("(?:mfg|mfd|manufactur)$date"),
+                        grab("(?:exp|use by)$date"), grab("(?:batch|b\\. ?no|lot)(?: ?no)?[.: ]+([A-Z0-9-]*[0-9][A-Z0-9-]*)"), "", price))
                 }
                 .addOnFailureListener { setStatus("Scan failed: ${it.message}") }
         } catch (e: Exception) { setStatus("Scan failed: ${e.message}") }
     }
 
-    private fun confirmScan(name: String, price: String) {
+    private fun confirmScan(name: String, price: String, extra: List<String>) {
         setStatus("Check the details, then save.")
         val n = EditText(this).apply { hint = "Product name"; setText(name) }
         val p = EditText(this).apply {
@@ -229,17 +297,20 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0)
             addView(n); addView(p)
         }
-        AlertDialog.Builder(this).setTitle("Scanned product").setView(box)
+        val fields = extraFields(box, extra)
+        AlertDialog.Builder(this).setTitle("Scanned product").setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save") { _, _ ->
                 val nm = n.text.toString().trim()
                 val pr = p.text.toString().toDoubleOrNull()
-                if (nm.isEmpty() || pr == null) { confirmScan(nm, p.text.toString()); return@setPositiveButton }
+                val values = fields.map { it.text.toString() }
+                if (nm.isEmpty() || pr == null) { confirmScan(nm, p.text.toString(), fields.map { it.text.toString() }); return@setPositiveButton }
                 lifecycleScope.launch {
                     val msg = try {
                         withContext(Dispatchers.IO) {
                             val old = ProductRepo.find(dbFile, nm, false)
                             if (old == null) ProductRepo.add(dbFile, nm, pr) else ProductRepo.updatePrice(dbFile, old.first, pr)
+                            ProductRepo.setDetails(dbFile, old?.first ?: nm, values, true)
                             "Saved $nm at ${ProductRepo.fmt(pr)}."
                         }
                     } catch (e: Exception) { "Save failed: ${e.message}" }
@@ -248,6 +319,7 @@ class MainActivity : AppCompatActivity() {
                         val wasOn = assistOn
                         startFlow(Mode.ADD, false)
                         resumeAssist = wasOn
+                        fromScan = true
                         pName = nm; pPrice = pr; step = Step.AGAIN
                         sayAdded()
                     }
@@ -298,10 +370,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun priceStep(p: Double) {
-        pPrice = p; step = Step.CONFIRM
-        val new = ProductRepo.fmt(p)
-        say(if (mode == Mode.ADD) t("Add $pName at $new? Say yes or no.", "$pName, விலை $new, சேர்க்கவா? ஆம் அல்லது இல்லை.")
-            else t("Change $pName from ${ProductRepo.fmt(oldPrice)} to $new? Say yes or no.", "$pName விலையை $new ஆக மாற்றவா? ஆம் அல்லது இல்லை."))
+        pPrice = p
+        detailPrompt(Step.BATCH)
+    }
+
+    private fun saveDetails() = ProductRepo.setDetails(dbFile, pName, listOf(dMfg, dExp, dBatch, "", dRetail), true)
+
+    private fun confirmStep() {
+        step = Step.CONFIRM
+        val new = ProductRepo.fmt(pPrice)
+        val more = listOf("batch" to dBatch, "mfg" to dMfg, "expiry" to dExp, "retail" to dRetail)
+            .filter { it.second.isNotEmpty() }.joinToString(", ") { "${it.first} ${it.second}" }
+            .let { if (it.isEmpty()) "" else ", $it" }
+        say(if (mode == Mode.ADD) t("Add $pName at $new$more? Say yes or no.", "$pName, விலை $new$more, சேர்க்கவா? ஆம் அல்லது இல்லை.")
+            else t("Change $pName from ${ProductRepo.fmt(oldPrice)} to $new$more? Say yes or no.", "$pName விலையை $new ஆக மாற்றவா$more? ஆம் அல்லது இல்லை."))
     }
 
     private fun answerFor(q: String): String {
@@ -365,6 +447,7 @@ class MainActivity : AppCompatActivity() {
         dbFile = File(filesDir, "excel.db")
 
         tamil = getPreferences(MODE_PRIVATE).getBoolean("tamil", false)
+        ProductRepo.tamilNames = tamil
 
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -479,8 +562,19 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             addView(toolbar, LinearLayout.LayoutParams(match, dp(56)))
             addView(frame, LinearLayout.LayoutParams(match, 0, 1f))
-            grid = TableLayout(context).apply { setColumnStretchable(1, true); setColumnShrinkable(1, true) }
-            addView(ScrollView(context).apply { addView(grid) }, LinearLayout.LayoutParams(match, 0, 1f))
+            etSearch = EditText(context).apply {
+                hint = t("Search product (Tamil or English)", "பொருளைத் தேடுங்கள் (தமிழ் / English)")
+                setSingleLine(); setPadding(dp(12), dp(8), dp(12), dp(8))
+                val refresh = Runnable { refreshGrid() }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) { handler.removeCallbacks(refresh); handler.postDelayed(refresh, 250) }
+                })
+            }
+            addView(etSearch, LinearLayout.LayoutParams(match, wrap))
+            grid = TableLayout(context)
+            addView(ScrollView(context).apply { addView(android.widget.HorizontalScrollView(context).apply { addView(grid) }) }, LinearLayout.LayoutParams(match, 0, 1f))
         }
 
         // ----- side navigation drawer -----
@@ -530,7 +624,12 @@ class MainActivity : AppCompatActivity() {
         toggle.syncState()
 
         setContentView(drawer)
-        refreshGrid()
+        lifecycleScope.launch {
+            if (!dbFile.exists()) withContext(Dispatchers.IO) {
+                runCatching { assets.open("products.xlsx").use { ExcelLoader.load(it, dbFile) } }
+            }
+            refreshGrid()
+        }
         updateAssistButton()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -576,7 +675,10 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         if (listening) { recognizer?.cancel(); listening = false }
         tvHeard.text = "You: $question"
-        if (!voiceCommand(question)) suggest(question)
+        if (!voiceCommand(question)) {
+            etSearch.setText(question.lowercase().trim().trimEnd('.', '?', '!').split(" ").filter { it !in fillers }.joinToString(" "))
+            suggest(question)
+        }
     }
 
     private fun reply(question: String) {
@@ -595,9 +697,9 @@ class MainActivity : AppCompatActivity() {
     private fun afterSpeaking() {
         when {
             mode != Mode.NONE ->
-                handler.postDelayed({ if (mode != Mode.NONE && !listening) startListening() }, 300)
+                handler.postDelayed({ if (mode != Mode.NONE && !listening) startListening() }, 100)
             assistOn ->
-                handler.postDelayed({ if (assistOn && !listening) startListening() }, 400)
+                handler.postDelayed({ if (assistOn && !listening) startListening() }, 100)
             else -> setStatus("Ready.")
         }
     }
@@ -642,6 +744,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLocale.toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !tamil)
         }
         listening = true
@@ -651,12 +755,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun freshRecognizer() {
         recognizer?.destroy()
-        recognizer = null
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
     }
 
     private fun sayAdded() {
         val msg = "Added $pName, price ${ProductRepo.fmt(pPrice)} rupees. " +
-            "Do you want to add more products? Say yes to scan the next product, or no."
+            (if (fromScan) "Scan next product? Yes or no." else "Add more? Yes or no.")
         tvPrompt.text = msg
         updateFlowInfo()
         tts.language = Locale("en", "IN")
@@ -667,9 +771,9 @@ class MainActivity : AppCompatActivity() {
         if (mode != Mode.NONE) {
             silentCount++
             if (silentCount > 4) { setStatus("Tap Mic to answer, or type."); return }
-            handler.postDelayed({ if (mode != Mode.NONE && !listening) startListening() }, 800)
+            handler.postDelayed({ if (mode != Mode.NONE && !listening) startListening() }, 300)
         } else if (assistOn) {
-            handler.postDelayed({ if (assistOn && !listening) startListening() }, 800)
+            handler.postDelayed({ if (assistOn && !listening) startListening() }, 300)
         } else setStatus("Ready.")
     }
 
@@ -721,7 +825,7 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null)
         tts.stop()
 
-        resumeAssist = false; pendingPrice = null
+        resumeAssist = false; pendingPrice = null; fromScan = false; clearDetails()
         mode = m; step = Step.NAME; pName = ""; pPrice = 0.0; oldPrice = 0.0; tries = 0; silentCount = 0
         homePanel.visibility = View.GONE
         flowPanel.visibility = View.VISIBLE
@@ -756,7 +860,9 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         if (pName.isNotEmpty()) sb.append("Product: ").append(pName).append("\n")
         if (mode == Mode.UPDATE && pName.isNotEmpty()) sb.append("Current price: ").append(ProductRepo.fmt(oldPrice)).append("\n")
-        if (step == Step.CONFIRM && mode != Mode.DELETE) sb.append("Price: ").append(ProductRepo.fmt(pPrice))
+        if (step.ordinal >= Step.BATCH.ordinal && mode != Mode.DELETE) sb.append("Price: ").append(ProductRepo.fmt(pPrice)).append("\n")
+        listOf("Batch" to dBatch, "Mfg date" to dMfg, "Expiry" to dExp, "Retail price" to dRetail)
+            .filter { it.second.isNotEmpty() }.forEach { sb.append(it.first).append(": ").append(it.second).append("\n") }
         tvFlowInfo.text = sb.toString()
     }
 
@@ -874,12 +980,21 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 Step.PRICE -> {
-                    val p = parsePrice(low)
+                    val p = if (mode == Mode.UPDATE && isSkip(low)) oldPrice else parsePrice(low)
                     if (p == null || p < 0) {
                         say(t("I did not catch a price. Please say or type a number.", "விலையை எண்ணாக சொல்லுங்கள்."))
                     } else {
                         priceStep(p)
                     }
+                }
+
+                Step.BATCH -> { dBatch = if (isSkip(low)) "" else raw.replace(" ", "").uppercase(); detailPrompt(Step.MFG) }
+                Step.MFG -> { dMfg = if (isSkip(low)) "" else normDate(raw); detailPrompt(Step.EXPIRY) }
+                Step.EXPIRY -> { dExp = if (isSkip(low)) "" else normDate(raw); detailPrompt(Step.RETAIL) }
+                Step.RETAIL -> {
+                    val v = if (isSkip(low)) null else parsePrice(low)
+                    if (!isSkip(low) && v == null) say(t("I did not catch a price. Say a number or skip.", "விலையை எண்ணாக சொல்லுங்கள் அல்லது skip."))
+                    else { dRetail = v?.let { ProductRepo.fmt(it) } ?: ""; confirmStep() }
                 }
 
                 Step.CONFIRM -> {
@@ -889,8 +1004,8 @@ class MainActivity : AppCompatActivity() {
                             val result = withContext(Dispatchers.IO) {
                                 try {
                                     when (mode) {
-                                        Mode.ADD -> { ProductRepo.add(dbFile, pName, pPrice); t("Added $pName at ${ProductRepo.fmt(pPrice)}.", "$pName சேர்க்கப்பட்டது.") }
-                                        Mode.UPDATE -> { ProductRepo.updatePrice(dbFile, pName, pPrice); t("Updated $pName to ${ProductRepo.fmt(pPrice)}.", "$pName விலை மாற்றப்பட்டது.") }
+                                        Mode.ADD -> { ProductRepo.add(dbFile, pName, pPrice); saveDetails(); t("Added $pName at ${ProductRepo.fmt(pPrice)}.", "$pName சேர்க்கப்பட்டது.") }
+                                        Mode.UPDATE -> { ProductRepo.updatePrice(dbFile, pName, pPrice); saveDetails(); t("Updated $pName to ${ProductRepo.fmt(pPrice)}.", "$pName விலை மாற்றப்பட்டது.") }
                                         Mode.DELETE -> { ProductRepo.delete(dbFile, pName); t("Deleted $pName.", "$pName நீக்கப்பட்டது.") }
                                         else -> ""
                                     }
@@ -910,11 +1025,12 @@ class MainActivity : AppCompatActivity() {
 
                 Step.AGAIN -> {
                     when {
-                        isYes(low) && mode == Mode.ADD -> {
+                        isYes(low) && mode == Mode.ADD && fromScan -> {
                             goHome()
                             takePhoto.launch(photoUri)
                         }
                         isYes(low) -> {
+                            pendingPrice = null; clearDetails()
                             step = Step.NAME; pName = ""; pPrice = 0.0; oldPrice = 0.0; tries = 0
                             say(nameQuestion())
                         }
